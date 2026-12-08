@@ -1,0 +1,148 @@
+"""Polling travel template. No incoming ports or external Python dependencies."""
+import asyncio
+import json
+import logging
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from gateway import Gateway, GatewayError, NoRedirect
+from protocol import make_request
+from storage import Store, QueueFull
+
+
+class TelegramError(Exception):
+    def __init__(self, code=0, retry_after=5):
+        super().__init__("Telegram delivery error")
+        self.code, self.retry_after = code, retry_after
+
+
+class Telegram:
+    def __init__(self, token):
+        self.url = "https://api.telegram.org/bot" + token + "/"
+        self.opener = urllib.request.build_opener(NoRedirect)
+
+    def call(self, method, **body):
+        request = urllib.request.Request(self.url + method, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with self.opener.open(request, timeout=35) as response:
+                data = json.loads(response.read(2_000_000))
+        except urllib.error.HTTPError as error:
+            try:
+                data = json.loads(error.read(8192))
+            except (OSError, ValueError):
+                data = {}
+            retry = data.get("parameters", {}).get("retry_after", 5)
+            raise TelegramError(error.code, retry if isinstance(retry, (int, float)) else 5) from None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            raise TelegramError() from None
+        if not data.get("ok"):
+            raise TelegramError(data.get("error_code", 0))
+        return data["result"]
+
+    async def send(self, user, text):
+        return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=text)
+
+
+async def process_one(store, gateway, telegram, row):
+    i, request = row["id"], row["request"]
+    try:
+        answer = row["reply"]
+        if answer is None:
+            if "_local" in request:
+                answer = {"text": request["_local"], "kind": "notice", "requestId": None}
+            else:
+                try:
+                    answer = await asyncio.to_thread(gateway.send, request)
+                except GatewayError as error:
+                    if error.code == 401:
+                        raise RuntimeError("Travel access rejected; provision and redeploy the bot") from None
+                    if not error.terminal:
+                        store.retry(i, error.retry_after)
+                        return
+                    answer = {"text": error.text, "kind": "notice", "requestId": None}
+            if not store.save_reply(i, answer):
+                return
+        chunks = [answer["text"][n:n + 3500] for n in range(0, len(answer["text"]), 3500)]
+        for index in range(row["chunk"], len(chunks)):
+            if not store.active(i):
+                return
+            await telegram.send(row["user"], chunks[index])
+            store.mark_chunk_sent(i, index)
+        if answer.get("requestId"):
+            await asyncio.to_thread(gateway.delivered, answer["requestId"])
+        store.mark_acked(i)
+        logging.info("milestone=reply_delivered kind=%s", answer["kind"])
+    except TelegramError as error:
+        if error.code in (400, 403):
+            store.mark_acked(i)
+        elif error.code == 401:
+            raise RuntimeError("Telegram token rejected") from None
+        else:
+            store.retry(i, max(5, error.retry_after))
+    except GatewayError as error:
+        if error.code == 401:
+            raise RuntimeError("Travel access rejected") from None
+        if error.terminal:
+            store.mark_acked(i)
+        else:
+            store.retry(i, error.retry_after)
+
+
+async def poll(store, telegram):
+    while True:
+        try:
+            updates = await asyncio.to_thread(telegram.call, "getUpdates", offset=store.offset(), timeout=25, allowed_updates=["message"])
+            for update in updates:
+                store.enqueue(update)
+        except QueueFull:
+            await asyncio.sleep(5)
+        except TelegramError as error:
+            if error.code in (401, 409):
+                raise RuntimeError("Telegram polling stopped: " + str(error.code)) from None
+            await asyncio.sleep(max(5, min(600, error.retry_after)))
+
+
+async def deliver(store, gateway, telegram):
+    tasks = {}
+    last_prune = 0
+    while True:
+        for user, task in list(tasks.items()):
+            if task.done():
+                task.result()
+                del tasks[user]
+        for row in store.pending():
+            if len(tasks) >= 4:
+                break
+            if row["user"] not in tasks:
+                tasks[row["user"]] = asyncio.create_task(process_one(store, gateway, telegram, row))
+        if time.time() - last_prune > 3600:
+            store.prune()
+            last_prune = time.time()
+        await asyncio.sleep(0.25)
+
+
+async def main():
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("Задайте BOT_TOKEN")
+    gateway = Gateway(os.environ.get("TRAVEL_GATEWAY_URL", ""), os.environ.get("TRAVEL_ACCESS_TOKEN", ""))
+    store = Store(Path(os.environ.get("DATA_DIR", "/data")) / "travel.db")
+    telegram = Telegram(token)
+    tasks = [asyncio.create_task(poll(store, telegram)), asyncio.create_task(deliver(store, gateway, telegram))]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        store.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    asyncio.run(main())
