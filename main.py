@@ -48,6 +48,8 @@ class Telegram:
 
 async def process_one(store, gateway, telegram, row):
     i, request = row["id"], row["request"]
+    if not store.active(i):
+        return
     try:
         answer = row["reply"]
         if answer is None:
@@ -110,6 +112,9 @@ async def deliver(store, gateway, telegram):
     last_prune = 0
     try:
         while True:
+            if time.time() - last_prune > 3600:
+                store.prune()
+                last_prune = time.time()
             for user, task in list(tasks.items()):
                 if task.done():
                     task.result()
@@ -119,9 +124,6 @@ async def deliver(store, gateway, telegram):
                     break
                 if row["user"] not in tasks:
                     tasks[row["user"]] = asyncio.create_task(process_one(store, gateway, telegram, row))
-            if time.time() - last_prune > 3600:
-                store.prune()
-                last_prune = time.time()
             await asyncio.sleep(0.25)
     finally:
         for task in tasks.values():

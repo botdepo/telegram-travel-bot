@@ -48,3 +48,13 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(tuple(row), (None, None, None))
         self.store.enqueue(update(1))
         self.assertEqual(self.store.pending(), [])
+
+    def test_new_in_the_same_batch_cannot_cancel_an_undelivered_delete(self):
+        self.store.enqueue(update(1, text="old private text"))
+        self.store.enqueue(update(2, text="/delete"))
+        self.store.enqueue(update(3, text="/new"))
+        first = self.store.pending()
+        self.assertEqual([row["request"]["action"] for row in first], ["delete"])
+        self.store.mark_acked("2")
+        self.assertEqual([row["request"]["action"] for row in self.store.pending()], ["new"])
+        self.assertFalse(self.store.active("1"))

@@ -148,8 +148,107 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await parent
         self.assertTrue(cancelled.is_set(), "worker must finish before main closes SQLite")
 
+    async def test_restart_does_not_forward_expired_inbox_text_to_the_gateway(self):
+        self.store.enqueue(update())
+        self.store.db.execute("UPDATE inbox SET created=created-?", (31 * 86400,))
+        self.store.db.commit()
+        self.store.close()
+        self.store = Store(self.path)
+        stale = self.store.pending()[0]
+        await process_one(self.store, self.gateway, self.telegram, stale)
+        self.assertEqual(self.gateway.calls, [], "expired copied payload must never reach the provider")
+        self.assertEqual(self.telegram.sent, [])
+
+    async def test_cancelled_copied_row_is_not_submitted_to_the_gateway(self):
+        self.store.enqueue(update())
+        stale = self.store.pending()[0]
+        self.store.enqueue(update(2, text="/delete"))
+        await process_one(self.store, self.gateway, self.telegram, stale)
+        self.assertEqual(self.gateway.calls, [])
+
 
 class HttpGatewayTests(unittest.TestCase):
+    def test_transient_ack_failure_retries_ack_without_resending_telegram_or_generation(self):
+        counts = {"message": 0, "ack": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.endswith("/message"):
+                    counts["message"] += 1
+                    self.send_response(200)
+                    data = {"requestId": "r", "kind": "itinerary", "text": "День 1: Тбилиси"}
+                else:
+                    counts["ack"] += 1
+                    failed = counts["ack"] == 1
+                    self.send_response(503 if failed else 200)
+                    data = {"error": "Временно недоступно"} if failed else {"ok": True}
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        async def check():
+            with tempfile.TemporaryDirectory() as folder:
+                store = Store(Path(folder) / "travel.db")
+                gateway = Gateway(f"http://127.0.0.1:{server.server_port}", "a" * 43)
+                telegram = Telegram()
+                try:
+                    store.enqueue(update())
+                    await process_one(store, gateway, telegram, store.pending()[0])
+                    self.assertEqual(len(telegram.sent), 1)
+                    self.assertEqual(len(store.pending(now=10**12)), 1)
+                    await process_one(store, gateway, telegram, store.pending(now=10**12)[0])
+                    self.assertEqual(len(telegram.sent), 1)
+                    self.assertEqual(store.pending(now=10**12), [])
+                    self.assertEqual(counts, {"message": 1, "ack": 2})
+                finally:
+                    store.close()
+
+        try:
+            asyncio.run(check())
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+    def test_cyrillic_and_emoji_boundaries_fit_the_real_eight_kib_body_limit(self):
+        accepted = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                size = int(self.headers["Content-Length"])
+                raw = self.rfile.read(size)
+                if size > 8192:
+                    self.send_error(400)
+                    return
+                body = json.loads(raw)
+                accepted.append(body["text"])
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"requestId": "r", "kind": "clarification", "text": "Уточните даты"}).encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            gateway = Gateway(f"http://127.0.0.1:{server.server_port}", "a" * 43)
+            for index, text in enumerate(["я" * 1500, "🚗" * 1500], 1):
+                self.assertEqual(gateway.send(make_request(update(index, text=text)))["kind"], "clarification")
+            self.assertEqual(accepted, ["я" * 1500, "🚗" * 1500])
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
     def test_local_http_contract_and_auth_header(self):
         received = []
 
