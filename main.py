@@ -108,20 +108,25 @@ async def poll(store, telegram):
 async def deliver(store, gateway, telegram):
     tasks = {}
     last_prune = 0
-    while True:
-        for user, task in list(tasks.items()):
-            if task.done():
-                task.result()
-                del tasks[user]
-        for row in store.pending():
-            if len(tasks) >= 4:
-                break
-            if row["user"] not in tasks:
-                tasks[row["user"]] = asyncio.create_task(process_one(store, gateway, telegram, row))
-        if time.time() - last_prune > 3600:
-            store.prune()
-            last_prune = time.time()
-        await asyncio.sleep(0.25)
+    try:
+        while True:
+            for user, task in list(tasks.items()):
+                if task.done():
+                    task.result()
+                    del tasks[user]
+            for row in store.pending():
+                if len(tasks) >= 4:
+                    break
+                if row["user"] not in tasks:
+                    tasks[row["user"]] = asyncio.create_task(process_one(store, gateway, telegram, row))
+            if time.time() - last_prune > 3600:
+                store.prune()
+                last_prune = time.time()
+            await asyncio.sleep(0.25)
+    finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
 async def main():
