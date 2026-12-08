@@ -74,8 +74,8 @@ class Store:
             return self.db.execute("UPDATE inbox SET reply=? WHERE id=? AND state='pending' AND payload IS NOT NULL", (json.dumps(reply, ensure_ascii=False), update_id)).rowcount == 1
 
     def active(self, update_id):
-        row = self.db.execute("SELECT state FROM inbox WHERE id=?", (update_id,)).fetchone()
-        return bool(row and row["state"] == "pending")
+        row = self.db.execute("SELECT state,created FROM inbox WHERE id=?", (update_id,)).fetchone()
+        return bool(row and row["state"] == "pending" and row["created"] >= time.time() - 30 * 86400)
 
     def mark_chunk_sent(self, update_id, chunk_index):
         with self.db:
@@ -91,7 +91,13 @@ class Store:
 
     def delete_user_data(self, user_id):
         # Called inside enqueue's transaction as well; no nested connection commit.
-        self.db.execute("UPDATE inbox SET state='done',payload=NULL,reply=NULL,user_id=NULL WHERE user_id=?", (user_id,))
+        rows = self.db.execute("SELECT id,payload FROM inbox WHERE user_id=?", (user_id,)).fetchall()
+        for row in rows:
+            # A queued delete is a server-side erasure obligation, not stale content.
+            # Keep it ahead of later /new or /delete commands until acknowledged.
+            if row["payload"] and json.loads(row["payload"]).get("action") == "delete":
+                continue
+            self.db.execute("UPDATE inbox SET state='done',payload=NULL,reply=NULL,user_id=NULL WHERE id=?", (row["id"],))
 
     def prune(self):
         with self.db:

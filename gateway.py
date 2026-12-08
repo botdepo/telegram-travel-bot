@@ -30,7 +30,7 @@ class Gateway:
         self.opener = urllib.request.build_opener(NoRedirect)
 
     def _call(self, path, body):
-        request = urllib.request.Request(self.origin + path, data=json.dumps(body).encode(), headers={
+        request = urllib.request.Request(self.origin + path, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers={
             "Content-Type": "application/json", "Authorization": "Bearer " + self.token,
         })
         try:
