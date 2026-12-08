@@ -6,7 +6,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
-from main import make_request, process_one, TelegramError
+from main import make_request, process_one, deliver, TelegramError
 from gateway import Gateway, GatewayError
 from storage import Store
 
@@ -127,6 +127,26 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await process_one(self.store, self.gateway, self.telegram, row)
         self.assertEqual({request["telegramUserId"] for request in self.gateway.calls}, {"123", "456"})
         self.assertEqual({user for user, _ in self.telegram.sent}, {"123", "456"})
+
+    async def test_delivery_shutdown_cancels_workers_before_the_store_is_closed(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        class BlockingTelegram:
+            async def send(self, user, text):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+        self.store.enqueue(update(text="/help"))
+        parent = asyncio.create_task(deliver(self.store, self.gateway, BlockingTelegram()))
+        await asyncio.wait_for(started.wait(), 2)
+        parent.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await parent
+        self.assertTrue(cancelled.is_set(), "worker must finish before main closes SQLite")
 
 
 class HttpGatewayTests(unittest.TestCase):
