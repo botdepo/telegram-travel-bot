@@ -38,7 +38,7 @@ async def journey():
             return row
 
         await step("/start travel_python_contract")
-        assert "OpenRouter" in telegram.sent[-1][1]
+        assert "OpenAI" in telegram.sent[-1][1]
         await step("/start", 790)
         telegram.fail = True
         original = await step("В Грузию на неделю")

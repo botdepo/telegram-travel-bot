@@ -80,7 +80,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.store.enqueue(update(text="/help"))
         await process_one(self.store, self.gateway, self.telegram, self.store.pending()[0])
         self.assertEqual(self.gateway.calls, [])
-        self.assertIn("OpenRouter", self.telegram.sent[0][1])
+        self.assertIn("OpenAI", self.telegram.sent[0][1])
 
     async def test_reply_is_persisted_before_delivery_and_reused_after_restart(self):
         self.store.enqueue(update())
