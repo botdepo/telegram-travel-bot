@@ -19,6 +19,7 @@ class Telegram:
             self.fail = False
             raise TelegramError(429, 1)
         self.sent.append((user, text))
+        return {"message_id": len(self.sent)}
 
 
 async def journey():
@@ -32,7 +33,7 @@ async def journey():
         async def step(text, user=789):
             nonlocal seq
             seq += 1
-            store.enqueue({"update_id": seq, "message": {"from": {"id": user}, "chat": {"id": user, "type": "private"}, "text": text}})
+            store.enqueue({"update_id": seq, "message": {"message_id": seq, "from": {"id": user}, "chat": {"id": user, "type": "private"}, "text": text}})
             row = next(r for r in store.pending(now=10**12) if r["id"] == str(seq))
             await process_one(store, gateway, telegram, row)
             return row

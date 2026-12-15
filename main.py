@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -43,7 +44,15 @@ class Telegram:
         return data["result"]
 
     async def send(self, user, text):
-        return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=text)
+        # Only the gateway's standalone HTTPS sources. Telegram counts UTF-16 units.
+        sources = [
+            {"type": "text_link", "url": match.group(),
+             "offset": len(text[:match.start()].encode("utf-16-le")) // 2,
+             "length": len(match.group().encode("utf-16-le")) // 2}
+            for match in re.finditer(r"^https://\S+$", text, re.MULTILINE)
+        ]
+        options = {"entities": sources, "link_preview_options": {"is_disabled": True}} if sources else {}
+        return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=text, **options)
 
 
 def reply_chunks(answer):
@@ -87,8 +96,13 @@ async def process_one(store, gateway, telegram, row):
         for index in range(row["chunk"], len(chunks)):
             if not store.active(i):
                 return
-            await telegram.send(row["user"], chunks[index])
-            store.mark_chunk_sent(i, index)
+            sent = await telegram.send(row["user"], chunks[index])
+            welcome_id = None
+            if answer["kind"] == "welcome":
+                welcome_id = sent.get("message_id") if isinstance(sent, dict) else None
+                if type(welcome_id) is not int or welcome_id <= 0:
+                    raise TelegramError()
+            store.mark_chunk_sent(i, index, welcome_id)
         if answer.get("requestId"):
             await asyncio.to_thread(gateway.delivered, answer["requestId"])
         store.mark_acked(i)

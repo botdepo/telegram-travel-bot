@@ -47,10 +47,20 @@ class Gateway:
                 data = json.loads(error.read(8192))
             except (ValueError, OSError):
                 data = {}
+            if not isinstance(data, dict):
+                data = {}
             text = data.get("error", "Помощник временно недоступен.")
             if not isinstance(text, str):
                 text = "Помощник временно недоступен."
-            terminal = error.code in (400, 403, 404, 502) or (error.code == 409 and data.get("code") == "conflict") or (error.code == 429 and data.get("code") in ("limit", "budget"))
+            # A failed generation is final; a proxy 502 on /delete or ack isn't.
+            model_request = body.get("action") == "message"
+            terminal = (
+                error.code in (400, 403, 404)
+                or (error.code == 502 and model_request)
+                or (error.code == 503 and model_request and data.get("code") == "disabled")
+                or (error.code == 409 and data.get("code") == "conflict")
+                or (error.code == 429 and data.get("code") in ("limit", "budget"))
+            )
             retry = data.get("retryAfter", 5)
             if not isinstance(retry, (float, int)) or isinstance(retry, bool):
                 retry = 5
@@ -63,7 +73,8 @@ class Gateway:
         data = self._call("/api/travel/message", request)
         if (not isinstance(data.get("requestId"), str) or len(data["requestId"]) > 40
                 or data.get("kind") not in ("welcome", "clarification", "itinerary", "saved_trip", "reset", "deleted", "notice")
-                or not isinstance(data.get("text"), str) or not data["text"] or len(data["text"]) > 8000):
+                # The 8000-character plan and its bounded source block travel together.
+                or not isinstance(data.get("text"), str) or not data["text"] or len(data["text"]) > 12000):
             raise GatewayError(502)
         return data
 

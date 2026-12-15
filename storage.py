@@ -6,6 +6,9 @@ from pathlib import Path
 from protocol import make_request
 
 
+RESEND = "Это сообщение пришло до уведомления об обработке данных. Если согласны, отправьте его ещё раз."
+
+
 class QueueFull(Exception):
     pass
 
@@ -20,6 +23,9 @@ class Store:
             PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
             INSERT OR IGNORE INTO meta VALUES ('offset',0);
+            CREATE TABLE IF NOT EXISTS welcome_boundary (
+              user_id TEXT PRIMARY KEY, message_id INTEGER NOT NULL, created REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS inbox (
               id INTEGER PRIMARY KEY, user_id TEXT, payload TEXT, reply TEXT,
               chunk INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending',
@@ -43,6 +49,14 @@ class Store:
             request = make_request(update)
             if request:
                 user = request["telegramUserId"]
+                if request["action"] == "delete":
+                    self.db.execute("DELETE FROM welcome_boundary WHERE user_id=?", (user,))
+                if "text" in request:
+                    boundary = self.db.execute("SELECT message_id FROM welcome_boundary WHERE user_id=?", (user,)).fetchone()
+                    message_id = update["message"].get("message_id")
+                    if boundary and (type(message_id) is not int or message_id <= boundary[0]):
+                        del request["text"]
+                        request["_local"] = RESEND
                 if request["action"] in ("delete", "new"):
                     self.delete_user_data(user)
                 if self.db.execute("SELECT count(*) FROM inbox WHERE state='pending'").fetchone()[0] >= 1000:
@@ -77,9 +91,20 @@ class Store:
         row = self.db.execute("SELECT state,created FROM inbox WHERE id=?", (update_id,)).fetchone()
         return bool(row and row["state"] == "pending" and row["created"] >= time.time() - 30 * 86400)
 
-    def mark_chunk_sent(self, update_id, chunk_index):
+    def mark_chunk_sent(self, update_id, chunk_index, welcome_id=None):
         with self.db:
             self.db.execute("UPDATE inbox SET chunk=? WHERE id=? AND state='pending'", (chunk_index + 1, update_id))
+            if welcome_id is None:
+                return
+            row = self.db.execute("SELECT user_id FROM inbox WHERE id=? AND state='pending'", (update_id,)).fetchone()
+            if not row:
+                return
+            # Commit the barrier before ack, including messages polled during sendMessage.
+            self.db.execute("INSERT OR REPLACE INTO welcome_boundary VALUES (?,?,?)", (row[0], welcome_id, time.time()))
+            self.db.execute("""
+                UPDATE inbox SET payload=json_set(json_remove(payload,'$.text'),'$._local',?)
+                WHERE user_id=? AND id>? AND state='pending' AND json_type(payload,'$.text')='text'
+            """, (RESEND, row[0], update_id))
 
     def mark_acked(self, update_id):
         with self.db:
@@ -101,4 +126,6 @@ class Store:
 
     def prune(self):
         with self.db:
+            # Telegram keeps undelivered updates for at most 24 hours.
+            self.db.execute("DELETE FROM welcome_boundary WHERE created<?", (time.time() - 86400,))
             self.db.execute("UPDATE inbox SET state='done',payload=NULL,reply=NULL,user_id=NULL WHERE created<?", (time.time() - 30 * 86400,))

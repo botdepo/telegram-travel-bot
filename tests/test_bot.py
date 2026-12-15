@@ -6,7 +6,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
-from main import make_request, process_one, deliver, TelegramError
+from main import make_request, process_one, deliver, reply_chunks, TelegramError, Telegram as TelegramApi
 from gateway import Gateway, GatewayError
 from storage import Store
 
@@ -82,6 +82,42 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.gateway.calls, [])
         self.assertIn("OpenAI", self.telegram.sent[0][1])
         self.assertIn("поиск цен", self.telegram.sent[0][1].lower())
+        self.assertIn("если доступен", self.telegram.sent[0][1].lower())
+
+    async def test_clickable_source_uses_telegram_utf16_offsets_after_emoji(self):
+        url = "https://museum.example/price?lang=ru&year=2026"
+        text = "🎟 450 RUB\n" + url + "\n\nИтого"
+        api = TelegramApi("test")
+        api.call = lambda method, **payload: payload
+        sent = await api.send("123", text)
+        self.assertEqual(sent.get("entities"), [{"type": "text_link", "url": url, "offset": 11, "length": len(url)}])
+        self.assertEqual(sent["text"], text)
+
+    async def test_text_sent_before_welcome_never_reaches_ai_even_after_restart_and_late_poll(self):
+        class WelcomeTelegram(Telegram):
+            async def send(self, user, text):
+                await super().send(user, text)
+                return {"message_id": 50}
+
+        telegram = WelcomeTelegram()
+        self.gateway.reply = {"kind": "welcome", "text": "Уведомление", "requestId": "w"}
+        self.store.enqueue(update(1, text="/start"))
+        self.store.enqueue(update(2, text="до уведомления"))
+        await process_one(self.store, self.gateway, telegram, self.store.pending()[0])
+        self.store.close()
+        self.store = Store(self.path)
+        for i, message_id, text in [(3, 49, "задержка"), (4, 51, "/trip"), (5, 52, "после уведомления")]:
+            value = update(i, text=text)
+            value["message"]["message_id"] = message_id
+            self.store.enqueue(value)
+        self.gateway.reply = {"kind": "notice", "text": "Ответ", "requestId": "r"}
+        for _ in range(4):
+            for row in self.store.pending():
+                await process_one(self.store, self.gateway, telegram, row)
+        self.assertEqual([r.get("text", r["action"]) for r in self.gateway.calls],
+                         ["start", "trip", "после уведомления"])
+        self.assertTrue(any("ещё раз" in text for _, text in telegram.sent))
+        self.assertFalse(self.store.pending(now=10**12))
 
     async def test_source_links_are_intact_across_delivery_retry(self):
         url = "https://museum.example/" + "a" * 400
@@ -185,6 +221,79 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HttpGatewayTests(unittest.TestCase):
+    def test_disabled_ai_releases_trip_and_help_but_proxy_failure_keeps_delete(self):
+        deletes = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                status, result = 200, {"ok": True}
+                if body.get("action") == "message":
+                    status, result = 503, {"code": "disabled", "error": "ИИ отключён. Используйте /trip."}
+                if body.get("action") == "trip":
+                    result = {"kind": "saved_trip", "text": "Казань", "requestId": "t"}
+                if body.get("action") == "delete":
+                    deletes.append(body["updateId"])
+                    if len(deletes) == 1:
+                        status, result = 502, None
+                    else:
+                        result = {"kind": "deleted", "text": "Удалено", "requestId": "d"}
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode() if result else b"Bad Gateway")
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        gateway = Gateway(f"http://127.0.0.1:{server.server_port}", "a" * 43)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "travel.db"
+            with self.subTest("disabled"):
+                store, telegram = Store(path), Telegram()
+                try:
+                    for i, text in enumerate(["Маршрут", "/trip", "/help"], 1):
+                        store.enqueue(update(i, text=text))
+                    for _ in range(3):
+                        for row in store.pending():
+                            asyncio.run(process_one(store, gateway, telegram, row))
+                    self.assertEqual(len(telegram.sent), 3)
+                    self.assertIn("отключён", telegram.sent[0][1])
+                    self.assertEqual(telegram.sent[1][1], "Казань")
+                    self.assertIn("/help", telegram.sent[2][1])
+                finally:
+                    store.close()
+            with self.subTest("delete"):
+                store, telegram = Store(path), Telegram()
+                store.enqueue(update(4, text="/delete"))
+                asyncio.run(process_one(store, gateway, telegram, store.pending()[0]))
+                store.close()
+                store = Store(path)
+                try:
+                    for row in store.pending(now=10**12):
+                        asyncio.run(process_one(store, gateway, telegram, row))
+                    self.assertEqual(deletes, ["4", "4"])
+                    self.assertEqual(telegram.sent, [("123", "Удалено")])
+                    self.assertFalse(store.pending(now=10**12))
+                finally:
+                    store.close()
+
+    def test_long_saved_plan_and_price_are_delivered_together(self):
+        url = "https://museum.example/tickets"
+        plan = "Я" * 7980 + "День 9. Поезд домой."
+        text = plan + "\n\nЦены на 15.12.2026 (UTC)\n450 RUB\n" + url
+        gateway = Gateway("http://127.0.0.1", "a" * 43)
+        gateway._call = lambda path, body: {"requestId": "r", "kind": "saved_trip", "text": text}
+        answer = gateway.send(make_request(update(text="/trip")))
+        parts = list(reply_chunks({**answer, "link_chunks": True}))
+        self.assertEqual("".join(parts), text)
+        self.assertTrue(all(len(part) <= 3500 for part in parts))
+
     def test_transient_ack_failure_retries_ack_without_resending_telegram_or_generation(self):
         counts = {"message": 0, "ack": 0}
 
