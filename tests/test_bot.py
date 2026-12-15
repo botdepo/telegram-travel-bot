@@ -81,6 +81,23 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await process_one(self.store, self.gateway, self.telegram, self.store.pending()[0])
         self.assertEqual(self.gateway.calls, [])
         self.assertIn("OpenAI", self.telegram.sent[0][1])
+        self.assertIn("поиск цен", self.telegram.sent[0][1].lower())
+
+    async def test_source_links_are_intact_across_delivery_retry(self):
+        url = "https://museum.example/" + "a" * 400
+        text = "П" * 3480 + "\n" + url + "\nИтог: 700 RUB"
+        self.gateway.reply["text"] = text
+        self.store.enqueue(update())
+        self.telegram.fail_after = 1
+        await process_one(self.store, self.gateway, self.telegram, self.store.pending()[0])
+        self.store.close()
+        self.store = Store(self.path)
+        await process_one(self.store, self.gateway, self.telegram, self.store.pending(now=10**12)[0])
+        parts = [s for _, s in self.telegram.sent]
+        self.assertEqual("".join(parts), text)
+        self.assertTrue(any(url in part for part in parts))
+        self.assertEqual(len(self.gateway.calls), 1)
+        self.assertEqual(self.gateway.acks, ["r"])
 
     async def test_reply_is_persisted_before_delivery_and_reused_after_restart(self):
         self.store.enqueue(update())

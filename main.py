@@ -46,6 +46,21 @@ class Telegram:
         return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=text)
 
 
+def reply_chunks(answer):
+    text = answer["text"]
+    # Persist the splitting rule with the reply: old outboxes use fixed offsets.
+    while len(text) > 3500:
+        end = 3500
+        if answer.get("link_chunks"):
+            start = text.rfind("\nhttps://", 0, end + 8) + 1
+            if 0 < start < end and not any(c.isspace() for c in text[start:end + 1]):
+                end = start
+        yield text[:end]
+        text = text[end:]
+    if text:
+        yield text
+
+
 async def process_one(store, gateway, telegram, row):
     i, request = row["id"], row["request"]
     if not store.active(i):
@@ -65,9 +80,10 @@ async def process_one(store, gateway, telegram, row):
                         store.retry(i, error.retry_after)
                         return
                     answer = {"text": error.text, "kind": "notice", "requestId": None}
+            answer = {**answer, "link_chunks": True}
             if not store.save_reply(i, answer):
                 return
-        chunks = [answer["text"][n:n + 3500] for n in range(0, len(answer["text"]), 3500)]
+        chunks = list(reply_chunks(answer))
         for index in range(row["chunk"], len(chunks)):
             if not store.active(i):
                 return
