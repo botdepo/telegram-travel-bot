@@ -85,9 +85,11 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.store.enqueue(update(text="/help"))
         await process_one(self.store, self.gateway, self.telegram, self.store.pending()[0])
         self.assertEqual(self.gateway.calls, [])
-        self.assertIn("OpenAI", self.telegram.sent[0][1])
-        self.assertIn("поиск цен", self.telegram.sent[0][1].lower())
-        self.assertIn("если доступен", self.telegram.sent[0][1].lower())
+        help_text = self.telegram.sent[0][1]
+        self.assertNotIn("openai", help_text.lower())
+        for command in ("/trip", "/new", "/delete"):
+            self.assertIn(command, help_text)
+        self.assertIn("https://botdepo.ru/privacy", help_text)
         self.assertEqual(self.telegram.actions, [])
 
     async def test_typing_renews_until_answer_and_stops_before_delivery_retry(self):
@@ -173,8 +175,64 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         api = TelegramApi("test")
         api.call = lambda method, **payload: payload
         sent = await api.send("123", text)
-        self.assertEqual(sent.get("entities"), [{"type": "text_link", "url": url, "offset": 11, "length": len(url)}])
-        self.assertEqual(sent["text"], text)
+        self.assertNotIn(url, sent["text"])
+        self.assertIn("Итого", sent["text"])
+        link, = sent["entities"]
+        self.assertEqual(link["url"], url)
+        self.assertEqual(link["type"], "text_link")
+        self.assertEqual(link["offset"], 11)
+        self.assertIn("museum.example", sent["text"].splitlines()[1])
+
+    async def test_rejected_format_retries_plain_saved_text_before_ack(self):
+        api = TelegramApi("test")
+        sent = []
+
+        def call(method, **payload):
+            if method == "sendMessage":
+                sent.append(payload)
+                if "entities" in payload:
+                    raise TelegramError(400)
+                self.assertEqual(self.gateway.acks, [])
+
+        api.call = call
+        self.store.enqueue(update())
+        self.gateway.reply["text"] = "Поезд\nhttps://tickets.example/train/"
+        await process_one(self.store, self.gateway, api, self.store.pending()[0])
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[1]["text"], self.gateway.reply["text"])
+        self.assertEqual(self.gateway.acks, ["r"])
+        self.assertEqual(len(self.gateway.calls), 1)
+
+    async def test_blocked_delivery_logs_code_only_and_never_acknowledges_success(self):
+        api = TelegramApi("test")
+
+        def call(method, **payload):
+            if method == "sendMessage":
+                raise TelegramError(403)
+
+        api.call = call
+        self.store.enqueue(update())
+        with self.assertLogs(level="WARNING") as warnings:
+            await process_one(self.store, self.gateway, api, self.store.pending()[0])
+        self.assertEqual([r.getMessage() for r in warnings.records if r.name == "root"],
+                         ["milestone=delivery_rejected code=403"])
+        self.assertEqual(self.gateway.acks, [])
+        self.assertEqual(self.store.pending(now=10**12), [])
+
+    async def test_train_links_and_bold_survive_shortening_previous_links(self):
+        api = TelegramApi("test")
+        api.call = lambda method, **payload: payload
+        url = "https://tickets.example/long?train=742"
+        booking = "https://rasp.yandex.ru/search/train/?when=2026-12-17"
+        sent = await api.send("123", f"🚆 Москва\nДешевле всего из найденных: №742В · от 808 ₽\n{url}\n{booking}")
+        encoded = sent["text"].encode("utf-16-le")
+        labels = {}
+        for entity in sent["entities"]:
+            start = entity["offset"] * 2
+            labels[entity.get("url", entity["type"])] = encoded[start:start + 2 * entity["length"]].decode("utf-16-le")
+        self.assertIn("742В", labels["bold"])
+        self.assertIn("tickets.example", labels[url])
+        self.assertIn("билет", labels[booking].lower())
 
     async def test_text_sent_before_welcome_never_reaches_ai_even_after_restart_and_late_poll(self):
         class WelcomeTelegram(Telegram):

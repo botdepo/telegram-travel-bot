@@ -6,6 +6,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -44,15 +45,36 @@ class Telegram:
         return data["result"]
 
     async def send(self, user, text):
-        # Only the gateway's standalone HTTPS sources. Telegram counts UTF-16 units.
-        sources = [
-            {"type": "text_link", "url": match.group(),
-             "offset": len(text[:match.start()].encode("utf-16-le")) // 2,
-             "length": len(match.group().encode("utf-16-le")) // 2}
-            for match in re.finditer(r"^https://\S+$", text, re.MULTILINE)
-        ]
-        options = {"entities": sources, "link_preview_options": {"is_disabled": True}} if sources else {}
-        return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=text, **options)
+        # Format after chunking so a delivery retry still uses the saved offsets.
+        lines, entities, offset = [], [], 0
+        for line in text.split("\n"):
+            entity = None
+            if re.fullmatch(r"https://\S+", line):
+                link = urllib.parse.urlsplit(line)
+                entity = {"type": "text_link", "url": line}
+                if link.hostname == "rasp.yandex.ru" and link.path == "/search/train/":
+                    line = "Выбрать билет на Яндекс Расписаниях"
+                elif line == "https://botdepo.ru/privacy":
+                    line = "Политика конфиденциальности"
+                else:
+                    line = f"Источник: {link.hostname}"
+            elif re.match(r"^(?:Дешевле всего из найденных|Днём без раннего подъёма): №", line):
+                entity = {"type": "bold"}
+            length = len(line.encode("utf-16-le")) // 2
+            if entity:
+                entities.append({**entity, "offset": offset, "length": length})
+            offset += length + 1
+            lines.append(line)
+        formatted = "\n".join(lines)
+        options = {"entities": entities, "link_preview_options": {"is_disabled": True}} if entities else {}
+        try:
+            return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=formatted, **options)
+        except TelegramError as error:
+            if error.code != 400 or not entities:
+                raise
+            # Telegram explicitly rejected the formatted chunk. Retry the saved original once.
+            return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=text,
+                                           link_preview_options={"is_disabled": True})
 
 
 def reply_chunks(answer):
@@ -124,6 +146,7 @@ async def process_one(store, gateway, telegram, row):
         logging.info("milestone=reply_delivered kind=%s", answer["kind"])
     except TelegramError as error:
         if error.code in (400, 403):
+            logging.warning("milestone=delivery_rejected code=%s", error.code)
             store.mark_acked(i)
         elif error.code == 401:
             raise RuntimeError("Telegram token rejected") from None
