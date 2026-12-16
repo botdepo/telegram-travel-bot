@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Thread, Event
+from unittest.mock import patch
 
 from main import make_request, process_one, deliver, reply_chunks, TelegramError, Telegram as TelegramApi
 from gateway import Gateway, GatewayError
@@ -19,6 +20,10 @@ class Telegram:
     def __init__(self):
         self.sent = []
         self.fail_after = None
+        self.actions = []
+
+    def call(self, method, **payload):
+        self.actions.append((method, payload))
 
     async def send(self, user, text):
         if self.fail_after is not None and len(self.sent) == self.fail_after:
@@ -83,6 +88,84 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("OpenAI", self.telegram.sent[0][1])
         self.assertIn("поиск цен", self.telegram.sent[0][1].lower())
         self.assertIn("если доступен", self.telegram.sent[0][1].lower())
+        self.assertEqual(self.telegram.actions, [])
+
+    async def test_typing_renews_until_answer_and_stops_before_delivery_retry(self):
+        self.store.enqueue(update())
+        ready = Event()
+        stopped = asyncio.Event()
+
+        def slow(request):
+            ready.wait(1)
+            return self.gateway.reply
+
+        async def tick(seconds):
+            if len(self.telegram.actions) == 1:
+                return
+            ready.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.gateway.send = slow
+        self.telegram.fail_after = 0
+        with patch("main.asyncio.sleep", tick):
+            await process_one(self.store, self.gateway, self.telegram, self.store.pending()[0])
+        expected = [("sendChatAction", {"chat_id": 123, "action": "typing"})] * 2
+        self.assertEqual(self.telegram.actions, expected)
+        self.assertTrue(stopped.is_set())
+        await process_one(self.store, self.gateway, self.telegram, self.store.pending(now=10**12)[0])
+        self.store.enqueue(update(2, text="/trip"))
+        await process_one(self.store, self.gateway, self.telegram, self.store.pending()[0])
+        self.assertEqual(self.telegram.actions, expected)
+        self.assertEqual(len(self.telegram.sent), 2)
+
+    async def test_typing_failure_is_not_a_delivery_failure(self):
+        self.store.enqueue(update())
+        attempted = Event()
+
+        def blocked(method, **body):
+            attempted.set()
+            raise TelegramError(429, 30)
+
+        self.telegram.call = blocked
+        self.gateway.send = lambda req: (attempted.wait(1), self.gateway.reply)[1]
+        await process_one(self.store, self.gateway, self.telegram, self.store.pending()[0])
+        self.assertTrue(attempted.is_set())
+        self.assertEqual(self.telegram.sent, [("123", "День 1: Тбилиси")])
+        self.assertEqual(self.gateway.acks, ["r"])
+
+    async def test_cancelling_search_stops_typing_without_sending_a_reply(self):
+        self.store.enqueue(update())
+        release = Event()
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        def slow(request):
+            release.wait(2)
+            return self.gateway.reply
+
+        async def tick(seconds):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.gateway.send = slow
+        with patch("main.asyncio.sleep", tick):
+            worker = asyncio.create_task(process_one(self.store, self.gateway, self.telegram, self.store.pending()[0]))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
+                self.assertTrue(stopped.is_set())
+                self.assertEqual(self.telegram.sent, [])
+                self.assertEqual(self.gateway.acks, [])
+            finally:
+                release.set()
 
     async def test_clickable_source_uses_telegram_utf16_offsets_after_emoji(self):
         url = "https://museum.example/price?lang=ru&year=2026"

@@ -14,6 +14,10 @@ class Telegram:
         self.sent = []
         self.fail = False
 
+    def call(self, method, **payload):
+        assert method == "sendChatAction" and payload["action"] == "typing"
+        return True
+
     async def send(self, user, text):
         if self.fail:
             self.fail = False

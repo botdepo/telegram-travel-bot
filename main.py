@@ -28,7 +28,7 @@ class Telegram:
     def call(self, method, **body):
         request = urllib.request.Request(self.url + method, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         try:
-            with self.opener.open(request, timeout=35) as response:
+            with self.opener.open(request, timeout=3 if method == "sendChatAction" else 35) as response:
                 data = json.loads(response.read(2_000_000))
         except urllib.error.HTTPError as error:
             try:
@@ -70,6 +70,16 @@ def reply_chunks(answer):
         yield text
 
 
+async def show_typing(store, telegram, row):
+    # Telegram clears the action on delivery or after five seconds.
+    while store.active(row["id"]):
+        try:
+            await asyncio.to_thread(telegram.call, "sendChatAction", chat_id=int(row["user"]), action="typing")
+        except TelegramError:
+            return
+        await asyncio.sleep(4)
+
+
 async def process_one(store, gateway, telegram, row):
     i, request = row["id"], row["request"]
     if not store.active(i):
@@ -80,6 +90,7 @@ async def process_one(store, gateway, telegram, row):
             if "_local" in request:
                 answer = {"text": request["_local"], "kind": "notice", "requestId": None}
             else:
+                typing = asyncio.create_task(show_typing(store, telegram, row)) if request["action"] == "message" else None
                 try:
                     answer = await asyncio.to_thread(gateway.send, request)
                 except GatewayError as error:
@@ -89,6 +100,10 @@ async def process_one(store, gateway, telegram, row):
                         store.retry(i, error.retry_after)
                         return
                     answer = {"text": error.text, "kind": "notice", "requestId": None}
+                finally:
+                    if typing:
+                        typing.cancel()
+                        await asyncio.gather(typing, return_exceptions=True)
             answer = {**answer, "link_chunks": True}
             if not store.save_reply(i, answer):
                 return
