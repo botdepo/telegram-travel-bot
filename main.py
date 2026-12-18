@@ -44,7 +44,7 @@ class Telegram:
             raise TelegramError(data.get("error_code", 0))
         return data["result"]
 
-    async def send(self, user, text):
+    async def send(self, user, text, starters=None):
         # Format after chunking so a delivery retry still uses the saved offsets.
         lines, entities, offset = [], [], 0
         for line in text.split("\n"):
@@ -67,10 +67,17 @@ class Telegram:
             lines.append(line)
         formatted = "\n".join(lines)
         options = {"entities": entities, "link_preview_options": {"is_disabled": True}} if entities else {}
+        if (isinstance(starters, list) and len(starters) == 3 and
+                all(isinstance(s, str) and 0 < len(s) <= 64 and s.strip() and
+                    not s.lstrip().startswith("/") and "\n" not in s for s in starters)):
+            options["reply_markup"] = {
+                "keyboard": [[{"text": label}] for label in starters],
+                "resize_keyboard": True, "one_time_keyboard": True,
+            }
         try:
             return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=formatted, **options)
         except TelegramError as error:
-            if error.code != 400 or not entities:
+            if error.code != 400 or not options:
                 raise
             # Telegram explicitly rejected the formatted chunk. Retry the saved original once.
             return await asyncio.to_thread(self.call, "sendMessage", chat_id=int(user), text=text,
@@ -133,7 +140,9 @@ async def process_one(store, gateway, telegram, row):
         for index in range(row["chunk"], len(chunks)):
             if not store.active(i):
                 return
-            sent = await telegram.send(row["user"], chunks[index])
+            starters = answer.get("starters") if answer["kind"] == "welcome" and index == len(chunks) - 1 else None
+            options = {"starters": starters} if starters else {}
+            sent = await telegram.send(row["user"], chunks[index], **options)
             welcome_id = None
             if answer["kind"] == "welcome":
                 welcome_id = sent.get("message_id") if isinstance(sent, dict) else None

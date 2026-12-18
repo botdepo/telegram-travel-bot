@@ -2,11 +2,12 @@
 import asyncio
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from gateway import Gateway
 from storage import Store
-from main import process_one, TelegramError
+from main import process_one, TelegramError, Telegram as TelegramApi
 
 
 class Telegram:
@@ -41,6 +42,31 @@ async def journey():
             row = next(r for r in store.pending(now=10**12) if r["id"] == str(seq))
             await process_one(store, gateway, telegram, row)
             return row
+
+        if sys.argv[1:] == ["starters"]:
+            telegram = TelegramApi("test")
+            sent = []
+
+            def capture(method, **payload):
+                if method == "sendMessage":
+                    sent.append(payload)
+                    return {"message_id": len(sent)}
+
+            telegram.call = capture
+            await step("/start travel_python_contract", 800)
+            await step("Поезд до Москвы 17 декабря", 800)
+            assert "с какой станции" in sent[-1]["text"], sent[-1]["text"]
+            for i, question in enumerate(["Из какого города", "Куда", "билет"]):
+                await step("/start travel_python_contract", 800 + i)
+                assert "OpenAI" in sent[-1]["text"]
+                buttons = sent[-1]["reply_markup"]["keyboard"]
+                await step(buttons[i][0]["text"], 800 + i)
+                assert question.lower() in sent[-1]["text"].lower()
+            await step("Калуга", 800)
+            assert "Из Калуги на выходные" in sent[-1]["text"] and "Тарусу" in sent[-1]["text"], sent[-1]["text"]
+            store.close()
+            print(json.dumps({"starters": len(buttons)}))
+            return
 
         await step("/start travel_python_contract")
         assert "OpenAI" in telegram.sent[-1][1]

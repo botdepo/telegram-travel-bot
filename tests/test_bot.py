@@ -61,6 +61,55 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    async def test_only_last_welcome_chunk_offers_three_plain_text_starters(self):
+        labels = ["🎲 Куда-нибудь на выходные", "🗺 Составить маршрут", "🔎 Найти билеты или жильё"]
+        telegram = TelegramApi("test")
+        sent = []
+
+        def call(method, **payload):
+            if method == "sendMessage":
+                sent.append(payload)
+                return {"message_id": len(sent)}
+
+        telegram.call = call
+        for i, extra in enumerate([{"kind": "welcome", "starters": labels}, {"kind": "welcome"},
+                                   {"kind": "notice", "starters": labels},
+                                   {"kind": "welcome", "starters": ["/delete", "x", "y"]}], 1):
+            self.gateway.reply = {"requestId": str(i), "text": "а" * 3501 if i == 1 else "Ответ", **extra}
+            self.store.enqueue(update(i, text="/start"))
+            await process_one(self.store, self.gateway, telegram, self.store.pending()[0])
+        self.assertEqual(len(sent), 5)
+        self.assertEqual([i for i, payload in enumerate(sent) if "reply_markup" in payload], [1])
+        markup = sent[1]["reply_markup"]
+        self.assertTrue(markup["one_time_keyboard"])
+        self.assertTrue(markup["resize_keyboard"])
+        self.assertEqual(markup["keyboard"], [[{"text": label}] for label in labels])
+        for row in markup["keyboard"]:
+            press = make_request(update(text=row[0]["text"]))
+            self.assertEqual(press["action"], "message")
+            self.assertEqual(press["text"], row[0]["text"])
+        self.assertEqual(self.gateway.acks, ["1", "2", "3", "4"])
+
+    async def test_rejected_keyboard_still_delivers_notice_before_ack(self):
+        telegram = TelegramApi("test")
+        attempts = []
+
+        def call(method, **payload):
+            if method == "sendMessage":
+                attempts.append(payload)
+                if "reply_markup" in payload:
+                    raise TelegramError(400)
+                return {"message_id": 42}
+
+        telegram.call = call
+        self.gateway.reply = {"requestId": "w", "kind": "welcome", "text": "Уведомление",
+                              "starters": ["🎲 Выходные", "🗺 Маршрут", "🔎 Поиск"]}
+        self.store.enqueue(update(text="/start"))
+        await process_one(self.store, self.gateway, telegram, self.store.pending()[0])
+        self.assertEqual([p["text"] for p in attempts], ["Уведомление", "Уведомление"])
+        self.assertNotIn("reply_markup", attempts[1])
+        self.assertEqual(self.gateway.acks, ["w"])
+
     def test_private_sender_and_chat_must_match(self):
         for change in [
             {"chat": {"id": -1, "type": "group"}},
